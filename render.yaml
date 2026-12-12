@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: pii-shield-worker
+    runtime: docker
+    rootDir: python-worker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    plan: free
+    envVars:
+      - key: SUPABASE_URL
+        value: https://vshjpyqzdccdncdrclvf.supabase.co
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: PII_SHIELD_WORKER_SECRET
+        sync: false
+      - key: PII_PRIVATE_STORAGE_BUCKET
+        value: raw-medical-docs
+      - key: PII_NER_MODEL
+        value: en_core_web_sm
+      - key: PII_WORKER_CONCURRENCY
+        value: "2"
+      - key: PII_WORKER_MAX_RETRIES
+        value: "3"
+      - key: PII_WORKER_RETRY_BASE_SEC
+        value: "1.0"
