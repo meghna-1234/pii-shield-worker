@@ -1,19 +1,23 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
+import postgres from "https://deno.land/x/postgresjs@v3.4.5/mod.js";
 
 const STAGE_PENDING_PII = "PENDING_PII";
 const MAX_WORKER_ATTEMPTS = 3;
 const BASE_RETRY_DELAY_MS = 500;
 const WORKER_TIMEOUT_MS = 10_000;
 
+const dbUrl = (Deno.env.get("SUPABASE_DB_URL") ?? "").trim();
+const sql = dbUrl ? postgres(dbUrl, { max: 2, prepare: false }) : null;
+
 interface DispatchRequest {
-  action?: "dispatch" | "dispatch_pending" | "status";
+  action?: "dispatch" | "dispatch_pending" | "status" | "ping_worker";
+  dispatch_id?: string;
   case_id?: string;
   case_number?: string;
   doc_id?: string | null;
   trigger_source?: string;
   dry_run?: boolean;
-  // Standard Supabase Database Webhook payload shape
   type?: string;
   table?: string;
   record?: Record<string, unknown>;
@@ -41,7 +45,6 @@ function timingSafeEqual(a: string, b: string): boolean {
   const ab = enc.encode(a);
   const bb = enc.encode(b);
   if (ab.length !== bb.length) {
-    // Compare against dummy buffer to keep branchless timing on mismatch length.
     let diff = 1;
     for (let i = 0; i < ab.length; i++) {
       diff |= ab[i] ^ (bb[i % (bb.length || 1)] ?? 0);
@@ -55,11 +58,62 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function authorizeRequest(req: Request): { ok: boolean; status: number; message: string } {
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function getSecretKeys(): string[] {
+  const raw = (Deno.env.get("SUPABASE_SECRET_KEYS") ?? "").trim();
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return Object.values(parsed)
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .map((v) => v.trim());
+  } catch {
+    return [];
+  }
+}
+
+async function authorizeRequest(
+  req: Request,
+): Promise<{ ok: boolean; status: number; message: string; dispatchId?: string; tokenCaseId?: string }> {
+  const dispatchId = (req.headers.get("x-dispatch-id") ?? "").trim();
+  const dispatchToken = (req.headers.get("x-dispatch-token") ?? "").trim();
+
+  if (dispatchId && dispatchToken) {
+    if (!sql) {
+      return { ok: false, status: 503, message: "Database connection unavailable for token verification." };
+    }
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuidRe.test(dispatchId)) {
+      return { ok: false, status: 403, message: "Invalid x-dispatch-id format." };
+    }
+    const tokenHash = await sha256Hex(dispatchToken);
+    const rows = await sql<{ case_id: string }[]>`
+      UPDATE pii_shield_internal.dispatch_logs
+         SET consumed_at = now()
+       WHERE dispatch_id = ${dispatchId}::uuid
+         AND token_hash = ${tokenHash}
+         AND consumed_at IS NULL
+         AND expires_at > now()
+      RETURNING case_id::text AS case_id
+    `;
+    if (rows.length === 0) {
+      return { ok: false, status: 403, message: "Invalid, expired, or already consumed dispatch token." };
+    }
+    return { ok: true, status: 200, message: "ok", dispatchId, tokenCaseId: rows[0].case_id };
+  }
+
   const dispatchSecret = (Deno.env.get("PII_SHIELD_DISPATCH_SECRET") ?? "").trim();
   const serviceRoleKey = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "").trim();
+  const secretKeys = getSecretKeys();
 
-  if (!dispatchSecret && !serviceRoleKey) {
+  if (!dispatchSecret && !serviceRoleKey && secretKeys.length === 0) {
     return {
       ok: false,
       status: 503,
@@ -69,10 +123,22 @@ function authorizeRequest(req: Request): { ok: boolean; status: number; message:
 
   const headerSecret = (req.headers.get("x-dispatch-secret") ?? "").trim();
   if (headerSecret) {
-    if (dispatchSecret && timingSafeEqual(headerSecret, dispatchSecret)) {
+    if (!dispatchSecret) {
+      return {
+        ok: false,
+        status: 503,
+        message: "PII_SHIELD_DISPATCH_SECRET is not configured in Edge Function secrets.",
+      };
+    }
+    if (timingSafeEqual(headerSecret, dispatchSecret)) {
       return { ok: true, status: 200, message: "ok" };
     }
     return { ok: false, status: 403, message: "Invalid x-dispatch-secret." };
+  }
+
+  const apiKeyHeader = (req.headers.get("apikey") ?? "").trim();
+  if (apiKeyHeader && secretKeys.some((k) => timingSafeEqual(apiKeyHeader, k))) {
+    return { ok: true, status: 200, message: "ok" };
   }
 
   const authHeader = req.headers.get("authorization") ?? "";
@@ -128,7 +194,6 @@ async function callWorkerWithRetry(
         return { ok: true, status: resp.status, attempts: attempt, data: lastData };
       }
 
-      // Do not retry client/auth errors except 429 rate-limit.
       if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {
         return {
           ok: false,
@@ -162,6 +227,7 @@ async function recordDispatchAudit(
   supabase: ReturnType<typeof createClient>,
   row: CaseRow,
   auditPatch: Record<string, unknown>,
+  dispatchId?: string,
 ): Promise<void> {
   const existing = row.pii_audit_summary && typeof row.pii_audit_summary === "object"
     ? row.pii_audit_summary
@@ -180,6 +246,17 @@ async function recordDispatchAudit(
   if (error) {
     console.error("Failed to persist dispatch audit summary:", error.message);
   }
+  if (sql && dispatchId && typeof auditPatch.status === "string") {
+    try {
+      await sql`
+        UPDATE pii_shield_internal.dispatch_logs
+           SET dispatch_status = ${auditPatch.status}
+         WHERE dispatch_id = ${dispatchId}::uuid
+      `;
+    } catch (err) {
+      console.error("Failed to update dispatch_logs status:", err);
+    }
+  }
 }
 
 Deno.serve(async (req: Request) => {
@@ -187,7 +264,7 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
 
-  const auth = authorizeRequest(req);
+  const auth = await authorizeRequest(req);
   if (!auth.ok) {
     return jsonResponse({ error: auth.message }, auth.status);
   }
@@ -241,9 +318,44 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // Extract case identifiers either from direct call or Supabase Webhook record.
+  if (action === "ping_worker") {
+    if (!workerUrl || !workerSecret) {
+      return jsonResponse({
+        status: "awaiting_worker_configuration",
+        worker_configured: false,
+        error: "Set PII_SHIELD_WORKER_URL and PII_SHIELD_WORKER_SECRET Edge Function secrets.",
+      }, 503);
+    }
+    const base = workerUrl.replace(/\/+$/, "");
+    let healthStatus = 0;
+    let healthBody: unknown = null;
+    try {
+      const hResp = await fetch(`${base}/health`, { signal: AbortSignal.timeout(WORKER_TIMEOUT_MS) });
+      healthStatus = hResp.status;
+      healthBody = await hResp.json().catch(() => null);
+    } catch (err) {
+      return jsonResponse({
+        status: "worker_unreachable",
+        health_error: err instanceof Error ? err.message : String(err),
+      }, 502);
+    }
+    const dispatchRes = await callWorkerWithRetry(workerUrl, workerSecret, {
+      dry_run: true,
+      trigger_source: "edge_ping_worker",
+    });
+    return jsonResponse({
+      status: dispatchRes.ok ? "ok" : "worker_auth_or_dispatch_failed",
+      health_status: healthStatus,
+      health: healthBody,
+      dispatch_status: dispatchRes.status,
+      dispatch_attempts: dispatchRes.attempts,
+      dispatch_response: dispatchRes.data,
+      error: dispatchRes.error ?? null,
+    }, dispatchRes.ok ? 200 : 502);
+  }
+
   const record = body.record && typeof body.record === "object" ? body.record : undefined;
-  const targetCaseId = body.case_id ?? (typeof record?.case_id === "string" ? record.case_id : undefined);
+  const targetCaseId = auth.tokenCaseId ?? body.case_id ?? (typeof record?.case_id === "string" ? record.case_id : undefined);
   const targetCaseNumber = body.case_number ?? (typeof record?.case_number === "string" ? record.case_number : undefined);
   const triggerSource = body.trigger_source ?? (body.table ? `webhook:${body.table}:${body.type ?? "EVENT"}` : "edge_http");
 
@@ -284,7 +396,7 @@ Deno.serve(async (req: Request) => {
       await recordDispatchAudit(supabase, row, {
         status: "WORKER_NOT_CONFIGURED",
         trigger_source: triggerSource,
-      });
+      }, auth.dispatchId);
     }
     return jsonResponse({
       status: "awaiting_worker_configuration",
@@ -312,7 +424,7 @@ Deno.serve(async (req: Request) => {
         attempts: res.attempts,
         trigger_source: triggerSource,
         worker_response: res.data,
-      });
+      }, auth.dispatchId);
     } else {
       anyFailure = true;
       await recordDispatchAudit(supabase, row, {
@@ -321,7 +433,7 @@ Deno.serve(async (req: Request) => {
         http_status: res.status,
         error: res.error,
         trigger_source: triggerSource,
-      });
+      }, auth.dispatchId);
     }
 
     dispatchResults.push({

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS pii_shield_internal.dispatch_logs (
   trigger_source text NOT NULL,
   dispatch_status text NOT NULL DEFAULT 'QUEUED',
   pg_net_request_id bigint,
+  pg_txid bigint DEFAULT pg_catalog.txid_current(),
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -116,6 +117,26 @@ BEGIN
 
   v_base_url := pii_shield_internal.get_vault_secret('project_url');
   v_dispatch_secret := pii_shield_internal.get_vault_secret('pii_shield_dispatch_secret');
+
+  -- Duplicate prevention: avoid firing multiple pg_net calls for the same case
+  -- within the same transaction or within a 3-second doc-burst window.
+  IF EXISTS (
+    SELECT 1
+      FROM pii_shield_internal.dispatch_logs dl
+     WHERE dl.case_id = v_case_id
+       AND dl.dispatch_status = 'QUEUED'
+       AND (
+         dl.pg_txid = pg_catalog.txid_current()
+         OR (TG_TABLE_NAME = 'claim_documents' AND dl.created_at > now() - interval '3 seconds')
+       )
+  ) THEN
+    INSERT INTO pii_shield_internal.dispatch_logs (
+      case_id, case_number, doc_id, trigger_source, dispatch_status
+    ) VALUES (
+      v_case_id, v_case_number, v_doc_id, TG_TABLE_NAME || ':' || TG_OP, 'COALESCED_DUPLICATE'
+    );
+    RETURN NEW;
+  END IF;
 
   IF v_base_url IS NULL OR v_base_url = '' OR v_dispatch_secret IS NULL OR v_dispatch_secret = '' THEN
     INSERT INTO pii_shield_internal.dispatch_logs (
