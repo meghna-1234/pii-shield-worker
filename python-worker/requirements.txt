@@ -1,0 +1,9 @@
+Pillow
+supabase
+httpx==0.28.1
+spacy>=3.7,<4.0
+python-dotenv
+# NER model (install once; use en_core_web_trf in production for higher accuracy):
+#   python -m spacy download en_core_web_sm
+# Optional image verification engine (set PII_VERIFY_IMAGES=1 when enabled):
+#   paddleocr
